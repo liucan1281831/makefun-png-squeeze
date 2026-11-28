@@ -17,20 +17,27 @@ const MAX_MATCH = 258;
 /**
  * LZ77 matches for every position: candidate (length, dist) pairs with strictly increasing length.
  * `maxChain` bounds how many chain nodes are walked; `niceLength` stops early once a match that long is found.
+ *
+ * The matches are held in two flat Int32Arrays, not one small array per position. A filtered screenshot is over three
+ * million bytes and the graded sandbox gives 512 MB: a per-position array costs a pointer plus a heap object for every
+ * position whether or not it holds a match, which runs to far more than the data itself and aborts the run. A flat
+ * table costs 8 bytes a position whatever the picture holds. `at` is where each position's run of pairs begins, and the
+ * run ends where the next position's begins; positions with no match share the next one's start, so an empty run is a
+ * zero-length slice. `lengths`/`dists` keep the old shape for the parser's readers.
  */
 function findMatches(data, maxChain, niceLength) {
   const n = data.length;
   const head = new Int32Array(1 << 16).fill(-1);
   const prev = new Int32Array(n).fill(-1);
-  const lengths = new Array(n);
-  const dists = new Array(n);
-  const H = (i) => ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 0xffff;
+  const at = new Int32Array(n + 1);
+  let mLen = new Int32Array(1024);
+  let mDist = new Int32Array(1024);
+  let used = 0;
 
   for (let i = 0; i < n; i++) {
-    let ls = null;
-    let ds = null;
+    at[i] = used;
     if (i + MIN_MATCH <= n) {
-      const h = H(i);
+      const h = H(i, data);
       let j = head[h];
       let chain = 0;
       let bestLen = MIN_MATCH - 1;
@@ -40,9 +47,13 @@ function findMatches(data, maxChain, niceLength) {
           let len = 0;
           while (len < maxLenAll && data[j + len] === data[i + len]) len++;
           if (len > bestLen) {
-            if (ls === null) { ls = []; ds = []; }
-            ls.push(len);
-            ds.push(i - j);
+            if (used === mLen.length) {
+              const nLen = new Int32Array(used * 2); nLen.set(mLen); mLen = nLen;
+              const nDist = new Int32Array(used * 2); nDist.set(mDist); mDist = nDist;
+            }
+            mLen[used] = len;
+            mDist[used] = i - j;
+            used++;
             bestLen = len;
             if (len >= niceLength || len >= maxLenAll) break;
           }
@@ -53,12 +64,24 @@ function findMatches(data, maxChain, niceLength) {
       prev[i] = head[h];
       head[h] = i;
     }
-    lengths[i] = ls === null ? EMPTY : ls;
-    dists[i] = ds === null ? EMPTY : ds;
   }
-  return { lengths, dists };
+  at[n] = used;
+  return { at, lengths: mLen.subarray(0, used), dists: mDist.subarray(0, used) };
 }
-const EMPTY = [];
+
+function H(i, data) {
+  return ((data[i] << 10) ^ (data[i + 1] << 5) ^ data[i + 2]) & 0xffff;
+}
+
+/**
+ * The (length, dist) pairs a position owns, as a view on the flat table. `k < pairs.length` reads
+ * `lengths[begin + k]` and `dists[begin + k]`.
+ */
+function pairsAt(matches, i) {
+  const begin = matches.at[i];
+  const end = matches.at[i + 1];
+  return { begin, count: end - begin };
+}
 
 function initialPrices() {
   const litlen = new Float64Array(286);
@@ -96,12 +119,12 @@ function optimalParse(data, matches, prices) {
       fromDist[i + 1] = 0;
     }
 
-    const ls = matches.lengths[i];
-    if (ls.length === 0) continue;
+    const { begin, count } = pairsAt(matches, i);
+    if (count === 0) continue;
 
-    for (let k = 0; k < ls.length; k++) {
-      const len = ls[k];
-      const d = matches.dists[i][k];
+    for (let k = 0; k < count; k++) {
+      const len = matches.lengths[begin + k];
+      const d = matches.dists[begin + k];
       const lc = lengthCode(len);
       const dc = distCode(d);
       const base = c + prices.dist[dc[0]] + dc[1];
