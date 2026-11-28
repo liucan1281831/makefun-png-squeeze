@@ -49,6 +49,12 @@ let work = 0;
  * Running the optimal parser on every strategy costs five times as much as it is worth: the strategies differ by a few
  * percent under zlib and by about the same under the optimal parse, so the two that won under zlib are where the next
  * round of effort belongs.
+ *
+ * Memory is the binding constraint, not time: the graded sandbox gives 512 MB and killing the process over it is an
+ * abort, not an exception. So the six strategies are measured one at a time and only their compressed bytes are kept —
+ * holding all six filtered copies of a 3.7 MB image would cost 22 MB before the optimal parser's own state, and the
+ * parser keeps a few arrays per sample position on top of that. The two winners are rebuilt from the samples when the
+ * parser runs, which costs one extra filter pass each and frees what it wrote as it goes.
  */
 function bestOf(width, height, colourType, samples, bpp, extra, effort) {
   const strategies = [0, 1, 2, 3, 4, 'minsum'];
@@ -56,9 +62,9 @@ function bestOf(width, height, colourType, samples, bpp, extra, effort) {
   for (const choose of strategies) {
     const raw = filterImage(samples, width, height, bpp, choose);
     const z = deflateSync(raw, { chunkSize: 32 * 1024, level: 9, strategy: 0, memLevel: 8 });
-    tried.push({ choose, raw, idat: new Uint8Array(z) });
+    tried.push({ choose, size: z.length, idat: new Uint8Array(z) });
   }
-  tried.sort((a, b) => a.idat.length - b.idat.length);
+  tried.sort((a, b) => a.size - b.size);
 
   const wrap = (idat) => pngOf([
     ['IHDR', ihdrOf(width, height, colourType)],
@@ -73,7 +79,8 @@ function bestOf(width, height, colourType, samples, bpp, extra, effort) {
   work += samples.length * 2;
 
   for (let i = 0; i < 2 && i < tried.length; i++) {
-    const z = zopfliDeflate(tried[i].raw, effort);
+    const raw = filterImage(samples, width, height, bpp, tried[i].choose);
+    const z = zopfliDeflate(raw, effort);
     const png = wrap(z);
     if (png.length < best.length) best = png;
   }
